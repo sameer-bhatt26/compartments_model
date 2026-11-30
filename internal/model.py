@@ -1,7 +1,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 from openpyxl.utils.dataframe import dataframe_to_rows
-from scipy.integrate import odeint
+from scipy.stats import norm
 import pandas as pd
 import tkinter as tk
 from tkinter import ttk
@@ -11,6 +11,7 @@ from tkinter import filedialog
 import openpyxl
 from scipy.optimize import curve_fit
 from initial_amounts import DEFAULT_BOUND_FRACTION, convert_mass, split_initial_mass
+from reversible_binding import binding_rates, simulate_release
 
 
 def check():
@@ -51,11 +52,13 @@ def check():
         N = int(N)
         global count
         count = int(get_entry_value(entry_count))  # Number of particles / fibres
-        global mass, mass_free, mass_bound
+        global mass, mass_free, mass_bound, k_off, k_on
         mass = get_entry_value(entry_mass)  # Total initial drug mass per particle/fibre (M)
         bound_fraction = get_entry_value(entry_bound_percent) / 100.0
         # Validate loading before converting units or running the solver.
         split_initial_mass(mass, bound_fraction)
+        k_off = get_entry_value(entry_k_off)
+        binding_rates(bound_fraction, k_off)
         global v
         v = get_entry_value(entry_v)  # Erosion front velocity (L/T)
         global D
@@ -91,7 +94,7 @@ def check():
                 D = D * 1e-24
                 R0 = R0 * 1e-12
                 h = h * 1e-12
-                slab_area = slab_area * 1e-12
+                slab_area = slab_area * 1e-24
                 kp = kp * 1e-12
                 SD = SD * 1e-12
             if Input_Parameters[1] == 'nm':
@@ -217,11 +220,15 @@ def check():
                 t0 = t0 / 31536000
                 tm = tm / 31536000
 
+        seconds = {'s': 1, 'min': 60, 'hour': 3600, 'day': 86400, 'year': 31536000}
+        k_off *= seconds[Output_Parameters[2]] / seconds[Input_Parameters[2]]
+        k_on, k_off = binding_rates(bound_fraction, k_off)
+
         if Output_Parameters[0] == 'ug':
-            Output_Parameters[0] = '\mu g'  # Fixes display of mu in figure titles
+            Output_Parameters[0] = r'\mu g'  # Fixes display of mu in figure titles
 
         if Output_Parameters[1] == 'um':
-            Output_Parameters[1] = '\mu m'  # Fixes display of mu in figure titles
+            Output_Parameters[1] = r'\mu m'  # Fixes display of mu in figure titles
 
         global experimental_time_column_number
         if entry_time_column.get() != '':
@@ -323,596 +330,67 @@ def define_params():
             experimental_concentration = []
 
 
-def calculate(time, D, v):
-    global R0
-    global c
-    global J_out, J_total, t_deg, solver
-    # print(enter_experimental_data.get())
-    # print(use_distribution.get())
-    # print(make_graphs.get())
+def calculate(time, D, v, off_rate=None):
+    """Run transport at a fixed k_off; the existing fit adjusts D and v."""
+    global Q1, J_out, J_total, solver, bound_solver, concentration_radius
+    global free_remaining, bound_remaining, simulation_result
+    sample_times = np.linspace(t0, tm, ti)
+    if ti < 2 or t0 < 0 or tm <= t0:
+        raise ValueError('Use at least two time points and 0 <= start < end time.')
+    rate = k_off if off_rate is None else off_rate
+    fraction = mass_bound / mass
+    if count < 1:
+        raise ValueError('Number of particles/fibres must be positive.')
+    if not np.isfinite(SD) or SD < 0 or bins < 1:
+        raise ValueError('Size standard deviation must be nonnegative and bins positive.')
+    if use_distribution.get() and geometry == 'slab':
+        raise ValueError('Size distributions are supported for cylinders and spheres.')
 
-    t = np.linspace(t0, tm, ti)  # Setup array with time values
+    def run(radius):
+        return simulate_release(
+            sample_times, geometry=geometry, radius=radius, compartments=N,
+            diffusion=D, erosion=v, total_mass=mass, bound_fraction=fraction,
+            k_off=rate, height=h, slab_area=slab_area, tolerance=tolerance)
 
-    global Q1, enter_experimental_data
-    Q1 = np.zeros(ti)  # Setup array that will hold values for release
-    J_out = np.zeros(len(t))  # Setup array that will hold flux values
-    J_total = np.zeros(len(t))  # Setup array that will hold total flux values
+    radii = np.array([R0])
+    weights = np.array([1 if geometry == 'slab' else count])
+    if use_distribution.get() and SD > 0:
+        # Deterministic quantiles keep the same size population during fitting.
+        sizes = norm.ppf((np.arange(count) + 0.5) / count, loc=R0, scale=SD)
+        if np.any(sizes <= 0):
+            raise ValueError('Size distribution includes nonpositive radii; reduce SD.')
+        populations, edges = np.histogram(sizes, bins=bins)
+        radii = (edges[:-1] + edges[1:]) / 2
+        occupied = populations > 0
+        radii, weights = radii[occupied], populations[occupied]
 
-    "###-=-=-=-=-=-=-=-=- Define all the Functions -=-=-=-=-=-=-=-=-###"
-    if define_functions is True:
-
-        def SLAB(c, t):
-            """ Setup the system of n equations"""
-            # kp = permeability coefficient (um/hour)
-            # kpn = permeability coefficient for the n^th compartment
-            kp = N * D / R0
-            kpn = 2 * D / ((N - n + 2) * R0 / N - v * t)
-            kpn2 = 2 * D / (((N - n + 1) * R0 / N - v * t))
-            if kpn2 >= 2 * D / (tolerance * R0 / N):
-                kpn2 = 2 * D / (tolerance * R0 / N)
-            dc = []
-            dc.append(kp * N / R0 * (-c[0] + c[1]))
-            for i in range(1, n - 2):
-                dc.append(kp * N / R0 * (c[i - 1] - 2 * c[i] + c[i + 1]))
-            dc.append(
-                kp * N / R0 * (c[n - 3] - c[n - 2])
-                + kpn * N / R0 * (c[n - 1] - c[n - 2])
-            )
-            dc.append(1 / (R0 - v * t - R0 * (n - 1) / N)
-                      * (kpn * (c[n - 2] - c[n - 1]) - kpn2 * c[n - 1])
-                      )
-            return np.array(dc)
-
-        def two_SLAB(c, t):
-            """ This system is solved if two compartments remain"""
-            # kpn = permeability coefficient (um/hour)
-            dc = []
-            kpn = 2 * D / (((N - n + 2) * R0 / N - v * t))
-            kpn2 = 2 * D / (((N - n + 1) * R0 / N - v * t))
-            if kpn2 >= 2 * D / (tolerance * R0 / N):
-                kpn2 = 2 * D / (tolerance * R0 / N)
-            dc.append(kpn * N / R0 * (-c[0] + c[1]))
-            dc.append(1 / (R0 - v * t - R0 * (n - 1) / N) * (kpn * (-c[1] + c[0]) - kpn2 * c[1]))
-            return np.array(dc)
-
-        def single_SLAB(c, t):
-            """This single ODE is solved if only one compartment remains"""
-            # kpn = permeability coefficient (um/hour)
-            kpn2 = 2 * D / (((N - n + 1) * R0 / N - v * t))
-            if kpn2 >= 2 * D / (tolerance * R0 / N):
-                kpn2 = 2 * D / (tolerance * R0 / N)
-            dc = -kpn2 * c[n - 1] / (R0 - v * t)
-            return np.array(dc)
-
-        def CYLINDER(c, t):
-            """ Setup the system of n equations"""
-            # kp = permeability coefficient (um/hour)
-            # kpn = permeability coefficient for the n^th compartment
-            kp = N * D / R0
-            kpn = 2 * D / ((N - n + 2) * R0 / N - v * t)
-            kpn2 = 2 * D / ((N - n + 1) * R0 / N - v * t)
-            if kpn2 >= 2 * D / (tolerance * R0 / N):
-                kpn2 = 2 * D / (tolerance * R0 / N)
-
-            dc = []
-            dc.append(2 * kp * N / R0 * (c[1] - c[0]))
-            for i in range(1, n - 2):
-                dc.append(
-                    2 * kp * N / (R0 * ((i + 1) ** 2 - (i) ** 2))
-                    * ((i) * (c[i - 1] - c[i]) + (i + 1) * (c[i + 1] - c[i]))
-                )
-            dc.append(
-                2 * N / (R0 * ((n - 1) ** 2 - (n - 2) ** 2))
-                * (kp * (n - 2) * (c[n - 3] - c[n - 2])
-                   + kpn * (n - 1) * (c[n - 1] - c[n - 2]))
-            )
-            dc.append(
-                2 / ((R0 - v * t) ** 2 - (R0 * (n - 1) / N) ** 2)
-                * (kpn * R0 * (n - 1) / n * (c[n - 2] - c[n - 1])
-                   - kpn2 * (R0 - v * t) * c[n - 1])
-            )
-            return np.array(dc)
-
-        def two_CYLINDER(c, t):
-            """ This system is solved if two compartments remain"""
-            # kpn = permeability coefficient (um/hour)
-            dc = []
-            kpn = 2 * D / ((N - n + 2) * R0 / N - v * t)
-            kpn2 = 2 * D / ((N - n + 1) * R0 / N - v * t)
-            if kpn2 >= 2 * D / (tolerance * R0 / N):
-                kpn2 = 2 * D / (tolerance * R0 / N)
-            dc.append(2 * kpn * N / R0 * (c[1] - c[0]))
-            dc.append(2 / ((R0 - v * t) ** 2 - (R0 / N) ** 2)
-                      * (kpn * R0 / 2 * (c[0] - c[1]) - kpn2 * (R0 - v * t) * c[1]))
-            return np.array(dc)
-
-        def single_CYLINDER(c, t):
-            """This single ODE is solved if only one compartment remains"""
-            # kpn = permeability coefficient (um/hour)
-            kpn2 = 2 * D / ((N - n + 1) * R0 / N - v * t)
-            if kpn2 >= 2 * D / (tolerance * R0 / N):
-                kpn2 = 2 * D / (tolerance * R0 / N)
-            dc = -2 * kpn2 / (R0 - v * t) * c[0]
-            return np.array(dc)
-
-        def SPHERE(c, t):
-            """ Setup the system of n equations"""
-            # kp = permeability coefficient (um/hour)
-            # kpn = permeability coefficient for the n^th compartment
-            kp = N * D / R0
-            kpn = 2 * D / ((N - n + 2) * R0 / N - v * t)
-            kpn2 = 2 * D / (((N - n + 1) * R0 / N - v * t))
-            if kpn2 >= 2 * D / (tolerance * (N - n + 1) * R0 / N):
-                kpn2 = 2 * D / (tolerance * (N - n + 1) * R0 / N)
-            dc = []
-            dc.append(3 * kp * N / R0 * (c[1] - c[0]))
-            for ii in range(1, n - 2):
-                i = ii + 1
-                dc.append(
-                    3 * kp * N * i ** 2 / (R0 * (i ** 3 - (i - 1) ** 3))
-                    * ((i - 1) ** 2 / i ** 2 * (c[ii - 1] - c[ii]) - c[ii] + c[ii + 1])
-                )
-            dc.append(
-                3 * N / (R0 * ((n - 1) ** 3 - (n - 2) ** 3))
-                * (kp * (n - 2) ** 2 * (c[n - 3] - c[n - 2])
-                   + kpn * (n - 1) ** 2 * (c[n - 1] - c[n - 2]))
-            )
-            dc.append(
-                3 / ((R0 - v * t) ** 3 - (R0 * (n - 1) / N) ** 3)
-                * (kpn * (R0 * (n - 1) / N) ** 2 * (c[n - 2] - c[n - 1])
-                   - kpn2 * (R0 - v * t) ** 2 * c[n - 1])
-            )
-            return np.array(dc)
-
-        def two_SPHERE(c, t):
-            """ This system is solved if two compartments remain"""
-            # kpn = permeability coefficient (um/hour)
-            dc = []
-            kpn = 2 * D / ((N - n + 2) * R0 / N - v * t)
-            kpn2 = 2 * D / (((N - n + 1) * R0 / N - v * t))
-            if kpn2 >= 2 * D / (tolerance * (N - n + 1) * R0 / N):
-                kpn2 = 2 * D / (tolerance * (N - n + 1) * R0 / N)
-            dc.append(3 * kpn * N / R0 * (c[1] - c[0]))
-            dc.append(
-                3 / ((R0 - v * t) ** 3 - (R0 / 2) ** 3)
-                * (kpn * (R0 / 2) ** 2 * (c[0] - c[1])
-                   - kpn2 * (R0 - v * t) ** 2 * c[1])
-            )
-            return np.array(dc)
-
-        def single_SPHERE(c, t):
-            """This single ODE is solved if only one compartment remains"""
-            # kpn = permeability coefficient (um/hour)
-            kpn2 = 2 * D / (((N - n + 1) * R0 / N - v * t))
-            if kpn2 >= 2 * D / (tolerance * (N - n + 1) * R0 / N):
-                kpn2 = 2 * D / (tolerance * (N - n + 1) * R0 / N)
-            dc = -3 * kpn2 / (R0 - v * t) * c[0]
-            return np.array(dc)
-
-    "###-=-=-=-=-=-=-=-=- Create Distribution -=-=-=-=-=-=-=-=-=-=-###"
-    if use_distribution.get() is True:
-        # Create a normal distribution with mean = R_0
-        # Equally subdivide the continuum from min to max of the distribution
-        n_bin1 = []  # Reassigns values in distribution to mid point of their bins
-        n_bin = []  # Holds the number of particles inside each bin
-        norm = np.random.normal(R0, SD, count)
-        bound = np.max([R0 - np.min(norm), np.max(norm) - R0])
-        x_bin = np.linspace(R0 - bound, R0 + bound, bins + 1)
-        # For every bin, check to see if each particle is in that bin
-        # If the particle is in that bin, reassign its value to the bins midpoint
-        for j in range(len(x_bin) - 1):
-            for i in range(count):
-                if x_bin[j] <= norm[i] <= x_bin[j + 1]:
-                    n_bin1.append((x_bin[j] + x_bin[j + 1]) / 2)
-        # A loop that counts how many particles are in each bin
-        # Stores values in n_bin
-        for j in range(len(x_bin) - 1):
-            n_bin2 = []
-            for i in range(count):
-                if n_bin1[i] == (x_bin[j] + x_bin[j + 1]) / 2:
-                    n_bin2.append(1)
-            n_bin.append(len(n_bin2))
-
-    "###-=-=-=-=-=-=- If using distributions, solve inside each bin -=-=-=-=-=-###"
-    if use_distribution.get() is True:
-        # Solve the ODE in the q^th bin
-        for q in range(bins):
-            # Set the radius used in the ODEs to the midpoint of the q^th bin
-            # (x_bin array holds the endpoints of each bin)
-            R0 = (x_bin[q] + x_bin[q + 1]) / 2
-            "###-=-=-=- Find at what time each compartment disappears -=-=-=-=-###"
-            # Check to see when each of the i compartments disappears.
-            # t_deg is an array that holds the degradation time points
-            # Check every value of v*t.
-            # The i^th compartment disappears when v*t becomes more than i*R0/n
-            # The times of degradation are stored in the array t_deg
-            t_deg = []
-            for i in range(N + 1):
-                for j in range(len(t)):
-                    if v * t[j] >= i * R0 / N:
-                        t_deg.append(j)
-                        break
-            # The final time point is added to allow the final system
-            # of equations to be solved
-            if len(t_deg) <= N:
-                t_deg.append(len(t))
-
-            "###-=-=-=-=-=-=- Solving the System in a Cylinder -=-=-=-=-=-=-###"
-            if geometry == 'cylinder':
-                "Cylinder-specific Parameters"
-                vol = np.pi * R0 ** 2 * h  # Initial volume of polymer
-                cm = (mass_free / vol)  # Initial concentration in the membrane (mg/mL)
-                cb = (mass_bound / vol)  # Concentration of drug bound to the polymer
-                c = np.ones(N) * cm  # Setup array with all initial conditions
-                J1 = []  # Setup array to hold values for the flux
-
-                "###-=-=-=-=-=-=-=-=- Run the ODE Solver -=-=-=-=-=-=-=-=-=-=-###"
-                # Change the number of equations everytime a compartment disappears
-                # n = the number of remaining compartments
-                for i in range(len(t_deg) - 1):
-                    n = N - i
-                    # kpn2 = permeability coefficient in outside submembrane
-                    kpn2 = 2 * D / ((N - n + 1) * R0 / N - v * t[t_deg[i]:t_deg[i + 1]])
-                    # put a bound on kpn2
-                    for j in range(len(kpn2)):
-                        if kpn2[j] >= 2 * D / (tolerance * R0 / N):
-                            kpn2[j] = 2 * D / (tolerance * R0 / N)
-
-                    # If n>2 compartments remain, solve the system of n ODEs.
-                    if n > 2:
-                        solver = odeint(CYLINDER, c, t[t_deg[i]:t_deg[i + 1]])
-                        # J1 is the flux of free drug plus flux of bound drug.
-                        # J1 = (kp+v)*C_n + v*C_b.
-                        J1 = np.append(
-                            J1,
-                            solver[:, -1] * kpn2
-                            + v * solver[:, -1] + v * cb
-                        )
-                        # Make current concentration the new initial condition.
-                        c = []
-                        for j in range(n - 1):
-                            c = np.append(c, solver[-1, j])
-                    # If 2 compartments remain, solve the system of 2 ODEs.
-                    if n == 2:
-                        solver = odeint(two_CYLINDER, c, t[t_deg[i]:t_deg[i + 1]])
-                        # Find J1 as before.
-                        J1 = np.append(
-                            J1,
-                            solver[:, -1] * kpn2
-                            + v * solver[:, -1] + v * cb
-                        )
-                        # Make current concentration the new initial condition.
-                        c = []
-                        for j in range(n - 1):
-                            c = np.append(c, solver[-1, j])
-                    # If 1 comparmtent remains, solve the single ODE.
-                    if n == 1:
-                        solver = odeint(single_CYLINDER, c, t[t_deg[i]:t_deg[i + 1]])
-                        # Find J1 as before.
-                        J1 = np.append(
-                            J1,
-                            solver[:, -1] * kpn2
-                            + v * solver[:, -1] + v * cb
-                        )
-
-                # J2 is the total flux
-                # J2 = J1*(surface area)*(number of fibres in the q^th bin)
-                # (n_bin[q] is the number of fibres in the q^th bin)
-                J2 = 2 * np.pi * h * (R0 - v * t[0:t_deg[-1]]) * J1 * n_bin[q]
-                # Q2 = integral(J2)
-                Q2 = np.cumsum(J2 * (tm - t0) / ti)
-
-            "###-=-=-=-=-=-=-=- Solving the System in a Sphere -=-=-=-=-=-=-=-###"
-            if geometry == 'sphere':
-                "Sphere-specific Parameters"
-                vol = 4 * np.pi * R0 ** 3 / 3  # Initial volume of polymer
-                cm = (mass_free / vol)  # Initial concentration in the membrane (mg/uL)
-                cb = (mass_bound / vol)  # Concentration of drug bound to the polymer
-                c = np.ones(N) * cm  # Setup array with all initial conditions
-                J1 = []  # Setup array to hold values for the flux
-                "###-=-=-=-=-=-=-=-=- Run the ODE Solver -=-=-=-=-=-=-=-=-=-=-###"
-                # Change the number of equations everytime a compartment disappears
-                # n = the number of remaining compartments
-                for i in range(len(t_deg) - 1):
-                    n = N - i
-                    # kpn2 = permeability coefficient of the outside submembrane
-                    kpn2 = 2 * D / (((N - n + 1) * R0 / N - v * t[t_deg[i]:t_deg[i + 1]]))
-                    # put a bound on kpn2
-                    for j in range(len(kpn2)):
-                        if kpn2[j] >= 2 * D / (tolerance * R0 / N):
-                            kpn2[j] = 2 * D / (tolerance * R0 / N)
-
-                    # If more than 2 compartments remain, solve system of n ODEs.
-                    if n > 2:
-                        solver = odeint(SPHERE, c, t[t_deg[i]:t_deg[i + 1]])
-                        # J1 is the flux of free drug plus flux of bound drug.
-                        # J1 = (kp+v)*C_n + v*C_b.
-                        J1 = np.append(
-                            J1,
-                            kpn2 * solver[:, -1]
-                            + v * solver[:, -1] + v * cb
-                        )
-                        # Make current concentration the new initial condition.
-                        c = []
-                        for j in range(n - 1):
-                            c = np.append(c, solver[-1, j])
-                    # If 2 compartments remain, solve the system of 2 ODEs.
-                    if n == 2:
-                        solver = odeint(two_SPHERE, c, t[t_deg[i]:t_deg[i + 1]])
-                        # Find J1 as before.
-                        J1 = np.append(
-                            J1,
-                            kpn2 * solver[:, -1]
-                            + v * solver[:, -1] + v * cb
-                        )
-                        # Make current concentration the new initial condition.
-                        c = []
-                        for j in range(n - 1):
-                            c = np.append(c, solver[-1, j])
-                    # If 1 comparmtent remains, solve the single ODE.
-                    if n == 1:
-                        solver = odeint(single_SPHERE, c, t[t_deg[i]:t_deg[i + 1]])
-                        # Find J1 as before.
-                        J1 = np.append(
-                            J1,
-                            kpn2 * solver[:, -1]
-                            + v * solver[:, -1] + v * cb
-                        )
-
-                # J2 is the total flux
-                # J2 = J1*(surface area)*(number of fibres in the q^th bin)
-                # (n_bin[q] is the number of fibres in the q^th bin)
-                J2 = 4 * np.pi * (R0 - v * t[0:t_deg[-1]]) ** 2 * J1 * n_bin[q]
-                # Q2 = integral(J2)
-                Q2 = np.cumsum(J2 * (tm - t0) / ti)
-
-            # Add the values for flux or Q to the running total from previous bins
-            for i in range(ti - len(Q2)):
-                Q2 = np.append(Q2, Q2[-1])
-            Q1 = Q1 + Q2
-            # J_out is the flux
-            for i in range(len(J1)):
-                J_out[i] = J1[i] + J_out[i]
-            for i in range(len(J1)):
-                J_total[i] = J2[i] + J_total[i]
-        J_out = J_out / (bins)
-
-    "###-=-=-=-=-=- If not using distributions, solve with mean radius-=-=-=-=-###"
-    if use_distribution.get() is False:
-
-        "###-=-=-=-=- Find at what time each compartment disappears -=-=-=-=-=-###"
-        # Check to see when each of the i compartments disappears.
-        # t_deg is an array that holds the degradation time points
-        # Check every value of v*t.
-        # The i^th compartment disappears when v*t becomes more than i*R0/n
-        # The times of degradation are stored in the array t_deg
-        t_deg = []
-        for i in range(N + 1):
-            for j in range(len(t)):
-                if v * t[j] >= i * R0 / N:
-                    t_deg.append(j)
-                    break
-        # The final time point is added to allow the final system
-        # of equations to be solved
-        if len(t_deg) <= N:
-            t_deg.append(len(t))
-
-        "###-=-=-=-=-=-=-=- Solving the System in a Slab -=-=-=-=-=-=-=-###"
-        if geometry == 'slab':
-            "Slab-specific Parameters"
-            area = slab_area  # Surface area
-            vol = area * R0  # Volume of polymer
-            cm = (mass_free / vol)  # Initial concentration in the membrane (ug/mL)
-            cb = (mass_bound / vol)  # Concentration of drug bound to the polymer
-            c = np.ones(N) * cm  # Setup array with all initial conditions
-            J_out = []  # Setup array to hold values for the flux
-
-            "###-=-=-=-=-=-=-=-=-=- Run the ODE Solver -=-=-=-=-=-=-=-=-=-=-=-###"
-            # Change the number of equations everytime a compartment disappears
-            # n = the number of remaining compartments
-            for i in range(len(t_deg) - 1):
-                n = N - i
-                # kpn2 = the permeability coefficient of outside submembrane
-                kpn2 = 2 * D / (((N - n + 1) * R0 / N - v * t[t_deg[i]:t_deg[i + 1]]))
-                # stop kpn2 from approaching infinity
-                for j in range(len(kpn2)):
-                    if kpn2[j] >= 2 * D / (tolerance * R0 / N):
-                        kpn2[j] = 2 * D / (tolerance * R0 / N)
-                # If more than 2 compartments remain, solve the system of n ODEs.
-                if n > 2:
-                    solver = odeint(SLAB, c, t[t_deg[i]:t_deg[i + 1]])
-                    # Find J_out, the flux of free drug plus flux of bound drug
-                    # J_out = (kp+v)*C_n + v*C_b.
-                    J_out = np.append(
-                        J_out,
-                        solver[:, -1] * kpn2
-                        + v * solver[:, -1] + v * cb
-                    )
-                    # Make the current concentration, the new initial condition.
-                    c = []
-                    for j in range(n - 1):
-                        c = np.append(c, solver[-1, j])
-                # If 2 compartments remain, solve the system of 2 ODEs.
-                if n == 2:
-                    solver = odeint(two_SLAB, c, t[t_deg[i]:t_deg[i + 1]])
-                    # Find J_out as before.
-                    J_out = np.append(
-                        J_out,
-                        solver[:, -1] * kpn2
-                        + v * solver[:, -1] + v * cb
-                    )
-                    # Make the current concentration, the new initial condition.
-                    c = []
-                    for j in range(n - 1):
-                        c = np.append(c, solver[-1, j])
-                # If 1 comparmtent remains, solve the single ODE.
-                if n == 1:
-                    solver = odeint(single_SLAB, c, t[t_deg[i]:t_deg[i + 1]])
-                    # Find J_out as before
-                    J_out = np.append(
-                        J_out,
-                        solver[:, -1] * kpn2
-                        + v * solver[:, -1] + v * cb
-                    )
-            # Calculate J_total, the total flux
-            # J_total = J_out*(surface area)
-            J_total = J_out * area
-            # Calculate total amount of drug released.
-            # Q1 = integral(J_total)
-            Q1 = np.cumsum(J_total * (tm - t0) / ti)
-            for i in range(ti - len(Q1)):
-                Q1 = np.append(Q1, Q1[-1])
-
-        "###-=-=-=-=-=-=-=- Solving the System in a Cylinder -=-=-=-=-=-=-=-###"
-        if geometry == 'cylinder':
-            "Cylinder-specific Parameters"
-            vol = np.pi * R0 ** 2 * h  # Initial volume of polymer
-            cm = (mass_free / vol)  # Initial concentration in the membrane (ug/mL)
-            cb = (mass_bound / vol)  # Concentration of drug bound to the polymer
-            c = np.ones(N) * cm  # Setup array with all initial conditions
-            J_out = []  # Setup array to hold values for the flux
-
-            "###-=-=-=-=-=-=-=-=-=- Run the ODE Solver -=-=-=-=-=-=-=-=-=-=-=-###"
-            # Change the number of equations everytime a compartment disappears
-            # n = the number of remaining compartments
-            for i in range(len(t_deg) - 1):
-                n = N - i
-                # kpn2 = permeability coefficient of outside submembrane
-                kpn2 = 2 * D / ((N - n + 1) * R0 / N - v * t[t_deg[i]:t_deg[i + 1]])
-                # stop kpn2 from approaching infinity
-                for j in range(len(kpn2)):
-                    if kpn2[j] >= 2 * D / (tolerance * R0 / N):
-                        kpn2[j] = 2 * D / (tolerance * R0 / N)
-
-                # If n>2 compartments remain, solve the system of n ODEs.
-                if n > 2:
-                    solver = odeint(CYLINDER, c, t[t_deg[i]:t_deg[i + 1]])
-                    # J_out is the flux of free drug plus flux of bound drug.
-                    # J_out = (kp+v)*C_n + v*C_b.
-                    J_out = np.append(
-                        J_out,
-                        solver[:, -1] * kpn2
-                        + v * solver[:, -1] + v * cb
-                    )
-                    # Make the current concentration, the new initial condition.
-                    c = []
-                    for j in range(n - 1):
-                        c = np.append(c, solver[-1, j])
-                # If 2 compartments remain, solve the system of 2 ODEs.
-                if n == 2:
-                    solver = odeint(two_CYLINDER, c, t[t_deg[i]:t_deg[i + 1]])
-                    # Find J1 as before.
-                    J_out = np.append(
-                        J_out,
-                        solver[:, -1] * kpn2
-                        + v * solver[:, -1] + v * cb
-                    )
-                    # Make the current concentration, the new initial condition.
-                    c = []
-                    for j in range(n - 1):
-                        c = np.append(c, solver[-1, j])
-                # If 1 comparmtent remains, solve the single ODE.
-                if n == 1:
-                    solver = odeint(single_CYLINDER, c, t[t_deg[i]:t_deg[i + 1]])
-                    # Calculate J_out as before
-                    J_out = np.append(
-                        J_out,
-                        solver[:, -1] * kpn2
-                        + v * solver[:, -1] + v * cb
-                    )
-            # Calculate J_total, the total flux out of all fibres
-            # J_total = J_out*(surface area)
-            J_total = 2 * np.pi * h * (R0 - v * t[0:t_deg[-1]]) * J_out * count
-            # Q1 = integral(J_total).
-            Q1 = np.cumsum(J_total * (tm - t0) / ti)
-            for i in range(ti - len(Q1)):
-                Q1 = np.append(Q1, Q1[-1])
-
-        "###-=-=-=-=-=-=-=- Solving the System in a Sphere -=-=-=-=-=-=-=-###"
-        if geometry == 'sphere':
-            "Sphere-specific Parameters"
-            vol = 4 * np.pi * R0 ** 3 / 3  # Initial volume of polymer
-            cm = (mass_free / vol)  # Initial concentration in the membrane (mg/uL)
-            cb = (mass_bound / vol)  # Concentration of drug bound to the polymer
-            c = np.ones(N) * cm  # Setup array with all initial conditions
-            J_out = []  # Setup array to hold values for the flux
-            "###-=-=-=-=-=-=-=-=-=- Run the ODE Solver -=-=-=-=-=-=-=-=-=-=-=-###"
-            # Change the number of equations everytime a compartment disappears
-            # n = the number of remaining compartments
-            for i in range(len(t_deg) - 1):
-                n = N - i
-                # kpn2 = permeability coefficient of outside submembrane
-                kpn2 = 2 * D / (((N - n + 1) * R0 / N - v * t[t_deg[i]:t_deg[i + 1]]))
-                # stop kpn2 from approaching infinity
-                for j in range(len(kpn2)):
-                    if kpn2[j] >= 2 * D / (tolerance * R0 / N):
-                        kpn2[j] = 2 * D / (tolerance * R0 / N)
-
-                # If more than 2 compartments remain, solve the system of n ODEs.
-                if n > 2:
-                    solver = odeint(SPHERE, c, t[t_deg[i]:t_deg[i + 1]])
-                    # J1 is the flux of free drug plus flux of bound drug.
-                    # J1 = (kp+v)*C_n + v*C_b.
-                    J_out = np.append(
-                        J_out,
-                        kpn2 * solver[:, -1]
-                        + v * solver[:, -1] + v * cb
-                    )
-                    # Make the current concentration, the new initial condition.
-                    c = []
-                    for j in range(n - 1):
-                        c = np.append(c, solver[-1, j])
-                # If 2 compartments remain, solve the system of 2 ODEs.
-                if n == 2:
-                    solver = odeint(two_SPHERE, c, t[t_deg[i]:t_deg[i + 1]])
-                    # Find J1 as before.
-                    J_out = np.append(
-                        J_out,
-                        kpn2 * solver[:, -1]
-                        + v * solver[:, -1] + v * cb
-                    )
-                    # Make the current concentration, the new initial condition.
-                    c = []
-                    for j in range(n - 1):
-                        c = np.append(c, solver[-1, j])
-                # If 1 comparmtent remains, solve the single ODE.
-                if n == 1:
-                    solver = odeint(single_SPHERE, c, t[t_deg[i]:t_deg[i + 1]])
-                    # Find J1 as before.
-                    J_out = np.append(
-                        J_out,
-                        kpn2 * solver[:, -1]
-                        + v * solver[:, -1] + v * cb
-                    )
-            # Calculate J_total, the total flux out of all fibres
-            # J_total = J_out*(surface area)
-            J_total = 4 * np.pi * (R0 - v * t[0:t_deg[-1]]) ** 2 * J_out * count
-            # Q1 = integral(J_total).
-            Q1 = np.cumsum(J_total * (tm - t0) / ti)
-            for i in range(ti - len(Q1)):
-                Q1 = np.append(Q1, Q1[-1])
-
-        "###-=-=-=-=-=-=-=-=-=- Calculations -=-=-=-=-=-=-=-=-###"
-
-    if enter_experimental_data.get() is True:
-        Q_out = clarify_Q(Q1, experimental_time, t)
-        return Q_out
-
-
-def clarify_Q(Q1, xm, t):
-    # -=-=-=-=-=- Q_output is new to regression code. It holds the calculated release values at the experimental t values
-    # -=-=-=-=-=- This is because the curve_fit program requires the input function to have a specific output of this type
-    Q_output = []
-    for j in xm[0]:
-        for i in range(len(t)):
-            if t[i] >= j:
-                Q_output.append(Q1[i])
-                break
-
-    # -=-=-=-=-=- number_of_steps is new to regression code. It gets printed to screen as regression is calculated to show progress
-    # number_of_steps += 1
-
-    return Q_output
+    Q1, J_total, J_out = (np.zeros(ti) for _ in range(3))
+    free_remaining, bound_remaining = (np.zeros(ti) for _ in range(2))
+    for radius, weight in zip(radii, weights):
+        result = run(radius)
+        Q1 += weight * result['released_mass']
+        J_total += weight * result['release_rate']
+        J_out += weight * result['flux']
+        free_remaining += weight * result['free_mass'].sum(axis=1)
+        bound_remaining += weight * result['bound_mass'].sum(axis=1)
+    J_out /= weights.sum()
+    # A size population has no single spatial profile; show the mean-radius
+    # object's profile while the time histories above include the population.
+    simulation_result = result if len(radii) == 1 and radii[0] == R0 else run(R0)
+    active = simulation_result['volumes'][-1] > 0
+    concentration_radius = simulation_result['centers'][-1, active]
+    solver = simulation_result['free_concentration'][:, active]
+    bound_solver = simulation_result['bound_concentration'][:, active]
+    if enter_experimental_data.get():
+        requested = np.asarray(time, dtype=float)
+        if np.any(requested < t0) or np.any(requested > tm):
+            raise ValueError('The simulation time range must cover the experimental times.')
+        if len(experimental_concentration):
+            raise ValueError('Fit release or flux data; spatial concentration fitting is not supported.')
+        values = Q1 if len(experimental_release) else (
+            J_total if len(experimental_total_flux) else J_out)
+        return np.interp(requested, sample_times, values)
+    return Q1
 
 
 def define_input_parameters():
@@ -1028,6 +506,7 @@ def regression():
         stat_v = pars[1]
         sd_D = np.sqrt(np.diag(cov)[0])
         sd_v = np.sqrt(np.diag(cov)[1])
+        calculate(t, stat_D, stat_v)
 
 
 def save_calcilated_data():
@@ -1077,10 +556,9 @@ def save_calcilated_data():
 
         R_label = 'Radius ({})'.format(Output_Parameters[1])
         C_label = 'Concentration ({}/{}^3)'.format(Output_Parameters[0], Output_Parameters[1])
-        dataset = pd.DataFrame({R_label: np.linspace(R0 / N / 2,
-                        R0 - (len(t_deg) - 2) * R0 / N - R0 / N / 2,
-                        N - len(t_deg) + 2), C_label: solver[-1, :]},
-                               columns=[R_label, C_label])
+        dataset = pd.DataFrame({R_label: concentration_radius,
+                                'Free ' + C_label: solver[-1, :],
+                                'Bound ' + C_label: bound_solver[-1, :]})
 
         for r in dataframe_to_rows(dataset, index=False, header=True):
             ws.append(r)
@@ -1100,6 +578,16 @@ def save_calcilated_data():
         for r in dataframe_to_rows(dataset, index=False, header=True):
             ws.append(r)
 
+    ws = wb.create_sheet('Drug mass balance')
+    for row in dataframe_to_rows(pd.DataFrame({
+            t_label: t, 'Free remaining': free_remaining,
+            'Bound remaining': bound_remaining, 'Released': Q1}), index=False):
+        ws.append(row)
+    ws.cell(1, 5, 'Mass unit: ' + Output_Parameters[0])
+    ws.cell(2, 5, 'k_off (1/' + Output_Parameters[2] + ')')
+    ws.cell(2, 6, k_off)
+    ws.cell(3, 5, 'k_on (1/' + Output_Parameters[2] + ')')
+    ws.cell(3, 6, k_on)
     wb.save(file_name + ".xlsx")
 
 
@@ -1142,6 +630,10 @@ def show_results():
             mass, mass_free, mass_bound, Output_Parameters[0], mass_bound / mass * 100),
         font=arial)
     mass_label.grid(row=4, column=0, padx=30, pady=10, sticky=tk.N)
+    tk.Label(output_results_root,
+             text='Fixed binding rates: k_off = {:.4g}, k_on = {:.4g} (1/{})'.format(
+                 k_off, k_on, Output_Parameters[2]), font=arial).grid(row=8, column=0)
+
 
     # -=-=-=-=-=- the following prints some relevant information to screen after calculations are complete
 
@@ -1212,19 +704,16 @@ def show_results():
         # Plot the concentration values
         if 'concentration' in plot:
             plt.subplot(rows, columns, concentration_position)
-            plt.plot(
-                np.linspace(R0 / N / 2,
-                            R0 - (len(t_deg) - 2) * R0 / N - R0 / N / 2,
-                            N - len(t_deg) + 2),
-                solver[-1, :],
-                "o"
-            )
+            plt.plot(concentration_radius, solver[-1, :], 'o-', label='Free')
+            plt.plot(concentration_radius, bound_solver[-1, :], 's-', label='Bound')
+            plt.legend()
+            plt.title('Final concentrations (mean radius for distributions)')
             plt.xlabel(f"Radius (${Output_Parameters[1]}$)", fontsize=x_text_size)
             plt.ylabel("Concentration "
                        f"(${Output_Parameters[0]}/{Output_Parameters[1]}^3$)",
                        fontsize=y_text_size)
             plt.xticks(np.linspace(0, R0, N + 1))
-            plt.ylim(0, np.max(c) * 1.1)
+            plt.ylim(bottom=0)
 
         # Plot the total flux
         if 'total_flux' in plot:
@@ -1654,6 +1143,12 @@ entry_bins = tk.Entry(tab1, width=15)
 entry_bins.grid(row=21, column=1, padx=15, pady=3, sticky=tk.W)
 entry_bins.insert(0, '10 (default)')
 
+k_off_label = tk.Label(tab1, text='Unbinding k_off [1/input time unit]:')
+k_off_label.grid(row=22, column=0, padx=15, pady=3, sticky=tk.E)
+entry_k_off = tk.Entry(tab1, width=15)
+entry_k_off.grid(row=22, column=1, padx=15, pady=3, sticky=tk.W)
+entry_k_off.insert(0, '0 (irreversible)')
+
 "###-=-=-=-=-=-=-=- Experimental data -=-=-=-=-=-=-=-###"
 
 
@@ -1741,7 +1236,7 @@ info5_label = tk.Label(tab2, text='Notes About Parameter Choices', font=arial). 
     grid(row=5, column=0, padx=10, sticky=tk.N, pady=10)
 info6_label = tk.Label(tab2, text='- Total drug includes free and bound drug. The 13.88% bound default is the PLA/betamethasone assumption; use 0% for all-free loading.',
                        wraplength=root.winfo_reqwidth() * 5).grid(row=6, column=0, padx=10, sticky=tk.W, pady=2)
-info7_label = tk.Label(tab2, text='- The tolerance should be much smaller for slabs than other geometries.',
+info7_label = tk.Label(tab2, text='- k_off uses inverse input time units. Zero disables binding exchange; k_on is derived from the initial bound fraction. Fits hold these rates fixed.',
                        wraplength=root.winfo_reqwidth() * 5).grid(row=7, column=0, padx=10, sticky=tk.W, pady=2)
 info8_label = tk.Label(tab2, text='- The larger the value chosen for N is, ti must chosen sufficiently large and ' +
                                   'tolerance sufficiently low.',
@@ -1773,9 +1268,12 @@ about1_label = tk.Label(tab3,
 def run_calculation():
     if not check():
         return
-    define_params()
-    regression()
-    show_results()
+    try:
+        define_params()
+        regression()
+        show_results()
+    except (ValueError, RuntimeError) as exc:
+        tk.messagebox.showerror('Calculation failed', str(exc))
 
 
 style.configure('Calculate.TButton', background='#3CB371', font=arial, width=20)
@@ -1784,7 +1282,7 @@ b5 = ttk.Button(tab1, text='Calculate', command=run_calculation,
 b5.grid(row=21, column=2, sticky=tk.E)
 
 emply_label = tk.Label(tab1, text='')
-emply_label.grid(row=22, column=0)
+emply_label.grid(row=23, column=0)
 
 root.mainloop()
 
