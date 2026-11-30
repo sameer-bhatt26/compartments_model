@@ -10,6 +10,7 @@ from tkinter import messagebox
 from tkinter import filedialog
 import openpyxl
 from scipy.optimize import curve_fit
+from initial_amounts import DEFAULT_BOUND_FRACTION, convert_mass, split_initial_mass
 
 
 def check():
@@ -50,10 +51,11 @@ def check():
         N = int(N)
         global count
         count = int(get_entry_value(entry_count))  # Number of particles / fibres
-        global mass
-        mass = get_entry_value(entry_mass)  # Mass of drug loaded (M)
-        global mass_bound
-        mass_bound = get_entry_value(entry_mass_bound)  # Mass of drug bound to polymer (M)
+        global mass, mass_free, mass_bound
+        mass = get_entry_value(entry_mass)  # Total initial drug mass per particle/fibre (M)
+        bound_fraction = get_entry_value(entry_bound_percent) / 100.0
+        # Validate loading before converting units or running the solver.
+        split_initial_mass(mass, bound_fraction)
         global v
         v = get_entry_value(entry_v)  # Erosion front velocity (L/T)
         global D
@@ -80,37 +82,8 @@ def check():
         global bins
         bins = int(get_entry_value(entry_bins))  # Number of bins in distribution
         # This next part just converts units
-        if Input_Parameters[0] != Output_Parameters[0]:
-            if Input_Parameters[0] == 'pg':
-                mass = mass * 1e-12
-                mass_bound = mass_bound * 1e-12
-            if Input_Parameters[0] == 'ng':
-                mass = mass * 1e-9
-                mass_bound = mass_bound * 1e-9
-            if Input_Parameters[0] == 'ug':
-                mass = mass * 1e-6
-                mass_bound = mass_bound * 1e-6
-            if Input_Parameters[0] == 'mg':
-                mass = mass * 1e-3
-                mass_bound = mass_bound * 1e-3
-            if Input_Parameters[0] == 'kg':
-                mass = mass * 1e3
-                mass_bound = mass_bound * 1e3
-            if Output_Parameters[0] == 'pg':
-                mass = mass * 1e12
-                mass_bound = mass_bound * 1e12
-            if Output_Parameters[0] == 'ng':
-                mass = mass * 1e9
-                mass_bound = mass_bound * 1e9
-            if Output_Parameters[0] == 'ug':
-                mass = mass * 1e6
-                mass_bound = mass_bound * 1e6
-            if Output_Parameters[0] == 'mg':
-                mass = mass * 1e3
-                mass_bound = mass_bound * 103
-            if Output_Parameters[0] == 'kg':
-                mass = mass * 1e-3
-                mass_bound = mass_bound * 10 - 3
+        mass = convert_mass(mass, Input_Parameters[0], Output_Parameters[0])
+        mass_free, mass_bound = split_initial_mass(mass, bound_fraction)
 
         if Input_Parameters[1] != Output_Parameters[1]:
             if Input_Parameters[1] == 'pm':
@@ -286,10 +259,13 @@ def check():
         else:
             experimental_concentration_column_number = -1
 
-    except ValueError:
-        tk.messagebox.showerror("Error", "All parameters must be entered!")
+    except ValueError as exc:
+        tk.messagebox.showerror("Error", str(exc))
+        return False
     except NameError:
         tk.messagebox.showerror("Error", "All parameters must be entered!")
+        return False
+    return True
 
     # print("check end")
 
@@ -565,7 +541,7 @@ def calculate(time, D, v):
             if geometry == 'cylinder':
                 "Cylinder-specific Parameters"
                 vol = np.pi * R0 ** 2 * h  # Initial volume of polymer
-                cm = (mass / vol)  # Initial concentration in the membrane (mg/mL)
+                cm = (mass_free / vol)  # Initial concentration in the membrane (mg/mL)
                 cb = (mass_bound / vol)  # Concentration of drug bound to the polymer
                 c = np.ones(N) * cm  # Setup array with all initial conditions
                 J1 = []  # Setup array to hold values for the flux
@@ -630,7 +606,7 @@ def calculate(time, D, v):
             if geometry == 'sphere':
                 "Sphere-specific Parameters"
                 vol = 4 * np.pi * R0 ** 3 / 3  # Initial volume of polymer
-                cm = (mass / vol)  # Initial concentration in the membrane (mg/uL)
+                cm = (mass_free / vol)  # Initial concentration in the membrane (mg/uL)
                 cb = (mass_bound / vol)  # Concentration of drug bound to the polymer
                 c = np.ones(N) * cm  # Setup array with all initial conditions
                 J1 = []  # Setup array to hold values for the flux
@@ -726,7 +702,7 @@ def calculate(time, D, v):
             "Slab-specific Parameters"
             area = slab_area  # Surface area
             vol = area * R0  # Volume of polymer
-            cm = (mass / vol)  # Initial concentration in the membrane (ug/mL)
+            cm = (mass_free / vol)  # Initial concentration in the membrane (ug/mL)
             cb = (mass_bound / vol)  # Concentration of drug bound to the polymer
             c = np.ones(N) * cm  # Setup array with all initial conditions
             J_out = []  # Setup array to hold values for the flux
@@ -791,7 +767,7 @@ def calculate(time, D, v):
         if geometry == 'cylinder':
             "Cylinder-specific Parameters"
             vol = np.pi * R0 ** 2 * h  # Initial volume of polymer
-            cm = (mass / vol)  # Initial concentration in the membrane (ug/mL)
+            cm = (mass_free / vol)  # Initial concentration in the membrane (ug/mL)
             cb = (mass_bound / vol)  # Concentration of drug bound to the polymer
             c = np.ones(N) * cm  # Setup array with all initial conditions
             J_out = []  # Setup array to hold values for the flux
@@ -856,7 +832,7 @@ def calculate(time, D, v):
         if geometry == 'sphere':
             "Sphere-specific Parameters"
             vol = 4 * np.pi * R0 ** 3 / 3  # Initial volume of polymer
-            cm = (mass / vol)  # Initial concentration in the membrane (mg/uL)
+            cm = (mass_free / vol)  # Initial concentration in the membrane (mg/uL)
             cb = (mass_bound / vol)  # Concentration of drug bound to the polymer
             c = np.ones(N) * cm  # Setup array with all initial conditions
             J_out = []  # Setup array to hold values for the flux
@@ -1160,9 +1136,11 @@ def show_results():
                           text='R0 = {:.2f} {},    CV = {:.2f}'.format(R0, Output_Parameters[1], SD / R0), font=arial)
     R_CV_label.grid(row=3, column=0, padx=30, pady=3, sticky=tk.N)
 
-    mass_label = tk.Label(output_results_root, text='with {} of drug loaded and {} percent of drug boud'.format(mass,
-                                                                                                                mass_bound / mass * 100),
-                          font=arial)
+    mass_label = tk.Label(
+        output_results_root,
+        text='Initial drug per particle/fibre: total {:.6g}, free {:.6g}, bound {:.6g} {} ({:.2f}% bound)'.format(
+            mass, mass_free, mass_bound, Output_Parameters[0], mass_bound / mass * 100),
+        font=arial)
     mass_label.grid(row=4, column=0, padx=30, pady=10, sticky=tk.N)
 
     # -=-=-=-=-=- the following prints some relevant information to screen after calculations are complete
@@ -1568,8 +1546,8 @@ def choose_output_time(val):
 ######## Other Parameters #########
 # N = 10  # Number of compartments
 # count = 1000  # Number of particles / fibres
-# mass = 120  # Mass of drug loaded (M)
-# mass_bound = 0  # Mass of drug bound to polymer (M)
+# mass = 120  # Total initial drug mass (M)
+# mass_free, mass_bound = split_initial_mass(mass)
 # v = 1.9e-8  # Erosion front velocity (L/T)
 # D = 5e-9  # Diffusion coefficient (L^2/T)
 # R0 = 0.1  # Initial radius/width (L)
@@ -1604,17 +1582,17 @@ entry_count = tk.Entry(tab1, width=15)
 entry_count.grid(row=9, column=1, padx=15, pady=3, sticky=tk.W)
 entry_count.insert(0, '1000 (default)')
 
-mass_label = tk.Label(tab1, text='Mass loaded in each particle / fibre [M]:')
+mass_label = tk.Label(tab1, text='Total initial drug per particle / fibre [M]:')
 mass_label.grid(row=10, column=0, padx=15, pady=3, sticky=tk.E)
 entry_mass = tk.Entry(tab1, width=15)
 entry_mass.grid(row=10, column=1, padx=15, pady=3, sticky=tk.W)
 entry_mass.insert(0, '120 (default)')
 
-mass_bound_label = tk.Label(tab1, text='Mass bound to each particle / fibre [M]:')
+mass_bound_label = tk.Label(tab1, text='Initially bound drug [% of total]:')
 mass_bound_label.grid(row=11, column=0, padx=15, pady=3, sticky=tk.E)
-entry_mass_bound = tk.Entry(tab1, width=15)
-entry_mass_bound.grid(row=11, column=1, padx=15, pady=3, sticky=tk.W)
-entry_mass_bound.insert(0, '0 (default)')
+entry_bound_percent = tk.Entry(tab1, width=15)
+entry_bound_percent.grid(row=11, column=1, padx=15, pady=3, sticky=tk.W)
+entry_bound_percent.insert(0, '{:.2f} (default)'.format(DEFAULT_BOUND_FRACTION * 100))
 
 v_label = tk.Label(tab1, text='Erosion front velocity [L/T]:')
 v_label.grid(row=12, column=0, padx=15, pady=3, sticky=tk.E)
@@ -1761,7 +1739,7 @@ info4_label = tk.Label(tab2, text='(4) If you have experimental data. Under "Ent
 
 info5_label = tk.Label(tab2, text='Notes About Parameter Choices', font=arial). \
     grid(row=5, column=0, padx=10, sticky=tk.N, pady=10)
-info6_label = tk.Label(tab2, text='- Don\'t make mass and mass_bound too small.',
+info6_label = tk.Label(tab2, text='- Total drug includes free and bound drug. The 13.88% bound default is the PLA/betamethasone assumption; use 0% for all-free loading.',
                        wraplength=root.winfo_reqwidth() * 5).grid(row=6, column=0, padx=10, sticky=tk.W, pady=2)
 info7_label = tk.Label(tab2, text='- The tolerance should be much smaller for slabs than other geometries.',
                        wraplength=root.winfo_reqwidth() * 5).grid(row=7, column=0, padx=10, sticky=tk.W, pady=2)
@@ -1792,8 +1770,16 @@ about1_label = tk.Label(tab3,
 
 ################################
 
+def run_calculation():
+    if not check():
+        return
+    define_params()
+    regression()
+    show_results()
+
+
 style.configure('Calculate.TButton', background='#3CB371', font=arial, width=20)
-b5 = ttk.Button(tab1, text='Calculate', command=lambda: [check(), define_params(), regression(), show_results()],
+b5 = ttk.Button(tab1, text='Calculate', command=run_calculation,
                 style='Calculate.TButton')
 b5.grid(row=21, column=2, sticky=tk.E)
 
