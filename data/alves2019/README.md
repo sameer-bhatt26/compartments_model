@@ -103,3 +103,17 @@ in the output directory; it is never used as experimental training data.
 
 See [FIT_RESULTS.md](FIT_RESULTS.md) and `fit_n100.json` for the completed
 100-compartment comparison, parameter values, convergence records and limitations.
+
+## Direct-source extraction and model selection
+
+A subsequent analysis digitizes the original Alves Figure 11 independently;
+`primary_figure11_digitized.csv` and `primary_digitization.json` retain its
+coordinates and calibration. The early points are crowded and some marker
+pairs overlap. The new extraction is not additional independent data or raw
+replicates. Its fit errors must be compared against models fitted to that same
+extraction, rather than directly against the previous 3.35 RMSE.
+
+See [MODEL_SELECTION.md](MODEL_SELECTION.md) for comparisons of fitted initial
+binding, reversible kinetics, an onset lag, and a transfer compartment, with
+withheld time points, chronological forecasting and extraction sensitivity.
+The original and new extractions are retained separately.

@@ -1,0 +1,20 @@
+{
+  "source": "Alves et al. 2019 Figure 11, left panel, blue 14% BET series",
+  "doi": "10.1016/j.eurpolymj.2019.05.001",
+  "image_url": "https://ars.els-cdn.com/content/image/1-s2.0-S0014305719302721-gr11_lrg.jpg",
+  "image_size": [
+    2953,
+    1160
+  ],
+  "x_calibration": [
+    0.15509843247745542,
+    -34.61774160083959
+  ],
+  "y_calibration": [
+    -0.10235382365389528,
+    91.9138593572557
+  ],
+  "method": "Manual bounding-box centres of 15 resolved triangle marker locations, independently calibrated on the original source figure. No line interpolation. Early overlapping locations remain approximate; no additional points imputed.",
+  "sensitivity_pixel_shift": 2,
+  "caution": "Two early marker pairs overlap. Centring a merged shape can introduce horizontal bias. Compare against Marriott reproduction and perturb early times by +/-2 source pixels. These perturbations are extraction sensitivity checks, not statistical confidence intervals."
+}

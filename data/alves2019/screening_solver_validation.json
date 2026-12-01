@@ -1,0 +1,33 @@
+{
+  "irreversible_lsoda_bdf_max_difference_pp": 2.2024846941803844e-06,
+  "reversible_lsoda_bdf_max_difference_pp": 2.5250767095030824e-06,
+  "tau_1e_5_vs_zero_max_difference_pp": 0.00018191296118397204,
+  "times_hours": [
+    0.0,
+    0.1,
+    0.5,
+    1.0,
+    2.0,
+    3.0,
+    5.0,
+    24.0,
+    48.0,
+    72.0,
+    96.0,
+    120.0,
+    144.0,
+    168.0,
+    254.0,
+    381.0,
+    504.0
+  ],
+  "reversible_check_parameters": {
+    "D": 0.00722,
+    "v": 0.0001,
+    "fraction": 0.25,
+    "koff": 0.01,
+    "N": 100
+  },
+  "receiver_vs_independent_trapezoidal_convolution_max_pp": 2.7803291990535772e-05,
+  "convolution_grid_spacing_hours": 0.002
+}

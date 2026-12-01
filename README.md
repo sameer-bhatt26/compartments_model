@@ -93,6 +93,23 @@ physical radius distribution, source citations and extraction coordinates.
 See [data provenance and reproduction instructions](data/alves2019/README.md).
 These are approximate plotted values; raw replicates were not obtained.
 
+### Comparing binding and early-time delay hypotheses
+
+The model-selection analysis uses an independent digitization of the original
+Alves Figure 11 and retains the earlier Marriott extraction for sensitivity
+analysis. It compares a fitted initial bound fraction, reversible binding,
+a hard lag, and a serial first-order transfer delay into the measured receptor.
+Diffusion-only variants check whether fitting erosion is necessary.
+
+Run `scripts/select_release_model.py` in its `screen`, `validate`, `refine`,
+and `sensitivity` phases, then `scripts/profile_receiver_binding.py` and
+`scripts/report_model_selection.py`; see `data/alves2019/MODEL_SELECTION.md`
+for the completed comparison. The fast screening solver implements the same
+cylindrical mass balances with a banded stiff solver. Installing optional
+`numba` accelerates repeated fits; it is not required for correctness.
+The transfer delay is a candidate measurement/transport model and does not
+establish a particular membrane mechanism.
+
 ### Synthetic demonstration
 
 ```sh
