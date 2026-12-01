@@ -9,7 +9,7 @@ from tkinter import font
 from tkinter import messagebox
 from tkinter import filedialog
 import openpyxl
-from scipy.optimize import curve_fit
+from fitting import fit_parameters, compare_models, observations
 from initial_amounts import DEFAULT_BOUND_FRACTION, convert_mass, split_initial_mass
 from reversible_binding import binding_rates, simulate_release
 
@@ -279,62 +279,49 @@ def check():
 
 def define_params():
     global experimental_time, experimental_flux, y_regression, experimental_total_flux
-    global experimental_release, experimental_x, experimental_concentration
+    global experimental_release, experimental_x, experimental_concentration, experimental_sigma
     global t
-    t = np.linspace(t0, tm, ti)  # Setup array with time values
-
-    if enter_experimental_data.get() is True:
-
-        if experimental_time_column_number > 0:
-            experimental_time = [
-                imported_data_1[experimental_time_column_number - 1, :],
-            ]
-
-        if experimental_flux_column_number > 0:
-            experimental_flux = [
-                imported_data_1[experimental_flux_column_number - 1, :],
-            ]
-            y_regression = experimental_flux
-        else:
-            experimental_flux = []
-
-        if experimental_total_flux_column_number > 0:
-            experimental_total_flux = [
-                imported_data_1[experimental_total_flux_column_number - 1, :],
-            ]
-            y_regression = experimental_total_flux
-        else:
-            experimental_total_flux = []
-
-        if experimental_release_column_number > 0:
-            experimental_release = [
-                imported_data_1[experimental_release_column_number - 1, :],
-            ]
-            y_regression = experimental_release
-        else:
-            experimental_release = []
-
-        if experimental_x_column_number > 0:
-            experimental_x = [
-                imported_data_1[experimental_x_column_number - 1, :],
-            ]
-        else:
-            experimental_x = []
-
-        if experimental_concentration_column_number > 0:
-            experimental_concentration = [
-                imported_data_1[experimental_concentration_column_number, :],
-            ]
-            y_regression = experimental_concentration
-        else:
-            experimental_concentration = []
+    t = np.linspace(t0, tm, ti)
+    experimental_flux, experimental_total_flux, experimental_release = [], [], []
+    experimental_concentration, experimental_x, experimental_sigma = [], [], None
+    if not enter_experimental_data.get():
+        return
+    if experimental_time_column_number <= 0:
+        raise ValueError('Select an experimental time column.')
+    choices = [(experimental_release_column_number, 'release'),
+               (experimental_flux_column_number, 'flux'),
+               (experimental_total_flux_column_number, 'total_flux')]
+    selected = [(column, name) for column, name in choices if column > 0]
+    if len(selected) != 1 or experimental_concentration_column_number > 0:
+        raise ValueError('Select exactly one release or flux column for fitting.')
+    if 'imported_data_1' not in globals():
+        raise ValueError('Open an experimental data file first.')
+    column, observable = selected[0]
+    sigma_column = int(entry_sigma_column.get()) if entry_sigma_column.get().strip() else 0
+    if sigma_column < 0:
+        raise ValueError('Uncertainty column must be positive or blank.')
+    try:
+        times = np.asarray(imported_data_1[experimental_time_column_number - 1], float)
+        values = np.asarray(imported_data_1[column - 1], float)
+        sigma = np.asarray(imported_data_1[sigma_column - 1], float) if sigma_column else None
+    except (IndexError, ValueError) as exc:
+        raise ValueError('Select valid numeric columns. The GUI spreadsheet must have no header row.') from exc
+    times, values, experimental_sigma = observations(times, values, sigma)
+    experimental_time, y_regression = [times], [values]
+    if observable == 'release':
+        experimental_release = [values]
+    elif observable == 'flux':
+        experimental_flux = [values]
+    else:
+        experimental_total_flux = [values]
 
 
-def calculate(time, D, v, off_rate=None):
-    """Run transport at a fixed k_off; the existing fit adjusts D and v."""
+def calculate(time, D, v, off_rate=None, observations_only=False):
+    """Run transport, sampling observations directly during parameter fitting."""
     global Q1, J_out, J_total, solver, bound_solver, concentration_radius
     global free_remaining, bound_remaining, simulation_result
-    sample_times = np.linspace(t0, tm, ti)
+    sample_times = np.unique(np.asarray(time, float)) if observations_only else np.linspace(t0, tm, ti)
+    sample_count = len(sample_times)
     if ti < 2 or t0 < 0 or tm <= t0:
         raise ValueError('Use at least two time points and 0 <= start < end time.')
     rate = k_off if off_rate is None else off_rate
@@ -359,13 +346,16 @@ def calculate(time, D, v, off_rate=None):
         sizes = norm.ppf((np.arange(count) + 0.5) / count, loc=R0, scale=SD)
         if np.any(sizes <= 0):
             raise ValueError('Size distribution includes nonpositive radii; reduce SD.')
-        populations, edges = np.histogram(sizes, bins=bins)
-        radii = (edges[:-1] + edges[1:]) / 2
-        occupied = populations > 0
-        radii, weights = radii[occupied], populations[occupied]
+        if np.ptp(sizes) == 0:
+            radii, weights = sizes[:1], np.array([count])
+        else:
+            populations, edges = np.histogram(sizes, bins=bins)
+            radii = (edges[:-1] + edges[1:]) / 2
+            occupied = populations > 0
+            radii, weights = radii[occupied], populations[occupied]
 
-    Q1, J_total, J_out = (np.zeros(ti) for _ in range(3))
-    free_remaining, bound_remaining = (np.zeros(ti) for _ in range(2))
+    Q1, J_total, J_out = (np.zeros(sample_count) for _ in range(3))
+    free_remaining, bound_remaining = (np.zeros(sample_count) for _ in range(2))
     for radius, weight in zip(radii, weights):
         result = run(radius)
         Q1 += weight * result['released_mass']
@@ -389,6 +379,8 @@ def calculate(time, D, v, off_rate=None):
             raise ValueError('Fit release or flux data; spatial concentration fitting is not supported.')
         values = Q1 if len(experimental_release) else (
             J_total if len(experimental_total_flux) else J_out)
+        if len(experimental_release) and release_percent.get():
+            values = values * 100 / (mass * weights.sum())
         return np.interp(requested, sample_times, values)
     return Q1
 
@@ -485,32 +477,41 @@ def get_entry_value(entr):
 
 
 def regression():
-    if enter_experimental_data.get() is False:
+    global stat_D, stat_v, stat_k_off, k_on, k_off, fit_result, comparison, original_Q
+    comparison, fit_result, original_Q = None, None, None
+    if not enter_experimental_data.get():
         calculate(t, D, v)
+        return
+    times, values = experimental_time[0], y_regression[0]
+    if np.any(times < t0) or np.any(times > tm):
+        raise ValueError('The plot time range must cover all fitted observations.')
+    predict = lambda ts, d, velocity, off: calculate(ts, d, velocity, off, observations_only=True)
+    if fit_binding.get():
+        if not 0 < mass_bound / mass < 1:
+            raise ValueError('Fitting binding requires an initial bound percentage strictly between 0 and 100.')
+        rates = np.geomspace(.001 / times.max(), 100 / times.max(), 7) if profile_binding.get() else []
+        comparison = compare_models(predict, times, values, [D, v, k_off], radius=R0,
+                                    sigma=experimental_sigma, profile_rates=rates,
+                                    progress=lambda message: print(message, flush=True))
+        fit_result = comparison['reversible']
+        baseline = comparison['irreversible']
+        calculate(t, baseline['D'], baseline['v'], 0)
+        original_Q = Q1.copy()
     else:
-        # # -=-=-=-=-=- iD and iv are initial guesses for diffusion coefficient and velocity of degradation
-        # iD = 6.8870e-5
-        # iv = 4.1186e-3
-        # -=-=-=-=-=- curve_fit runs the regression, inputs are
-        # -=-=-=-=-=- f is input function, xdata is an array of experimental time values, ym is an array of experimental release values
-        # -=-=-=-=-=- p0 is an array containing the initial guess for diffusion coefficient, then the velocity of erosion
-        # -=-=-=-=-=- bounds is a tuple of arrays, the first array is the lower bounds for D then v, the second array are upper bounds
-        pars, cov = curve_fit(f=calculate, xdata=experimental_time[0], ydata=y_regression[0],
-                              p0=[D, v],
-                              bounds=([D / 100, v / 100], [D * 100, v * 100]),
-                              )
-
-        # -=-=-=-=-=- the following prints some relevant information to screen after calculations are complete
-        global stat_D, stat_v, sd_D, sd_v
-        stat_D = pars[0]
-        stat_v = pars[1]
-        sd_D = np.sqrt(np.diag(cov)[0])
-        sd_v = np.sqrt(np.diag(cov)[1])
-        calculate(t, stat_D, stat_v)
+        fit_result = fit_parameters(predict, times, values, [D, v, k_off], radius=R0,
+                                    sigma=experimental_sigma, fixed_off=k_off)
+        if not fit_result['success']:
+            raise RuntimeError('Fit did not converge: ' + fit_result['message'])
+    stat_D, stat_v, stat_k_off = (fit_result[name] for name in ['D', 'v', 'k_off'])
+    k_off = stat_k_off
+    k_on, k_off = binding_rates(mass_bound / mass, k_off)
+    calculate(t, stat_D, stat_v, k_off)
 
 
 def save_calcilated_data():
     file_name = tk.filedialog.asksaveasfilename()
+    if not file_name:
+        return
 
     wb = openpyxl.Workbook()
     i = 0
@@ -588,7 +589,31 @@ def save_calcilated_data():
     ws.cell(2, 6, k_off)
     ws.cell(3, 5, 'k_on (1/' + Output_Parameters[2] + ')')
     ws.cell(3, 6, k_on)
-    wb.save(file_name + ".xlsx")
+    if fit_result is not None:
+        ws = wb.create_sheet('Fit summary')
+        ws.append(['Model', 'D', 'v', 'k_off', 'RMSE', 'Objective', 'Converged', 'At bounds'])
+        fitted = {'reversible': fit_result} if comparison is None else {
+            name: comparison[name] for name in ['irreversible', 'reversible']}
+        for name, fit in fitted.items():
+            ws.append([name, fit['D'], fit['v'], fit['k_off'], fit['rmse'],
+                       fit['objective'], fit['success'], ', '.join(fit['at_bounds'])])
+        ws.append(['Time unit', Output_Parameters[2], 'Length unit', Output_Parameters[1]])
+        ws.append(['Profile scores are descriptive, not confidence intervals.'])
+        ws = wb.create_sheet('Residuals')
+        ws.append(['Time', 'Observed', 'Predicted', 'Residual'])
+        for row in zip(experimental_time[0], y_regression[0], fit_result['prediction'], fit_result['residuals']):
+            ws.append([float(item) for item in row])
+    if comparison is not None:
+        ws = wb.create_sheet('Model comparison')
+        ws.append(['Time', 'Irreversible released mass', 'Reversible released mass', 'Difference'])
+        for row in zip(t, original_Q, Q1, Q1 - original_Q):
+            ws.append([float(item) for item in row])
+        ws = wb.create_sheet('Rate profile')
+        ws.append(['k_off', 'D', 'v', 'Objective', 'Delta objective', 'Converged'])
+        for fit in comparison['profile']:
+            ws.append([fit['k_off'], fit['D'], fit['v'], fit['objective'],
+                       fit['delta_objective'], fit['success']])
+    wb.save(file_name if file_name.lower().endswith('.xlsx') else file_name + '.xlsx')
 
 
 def show_results():
@@ -631,7 +656,7 @@ def show_results():
         font=arial)
     mass_label.grid(row=4, column=0, padx=30, pady=10, sticky=tk.N)
     tk.Label(output_results_root,
-             text='Fixed binding rates: k_off = {:.4g}, k_on = {:.4g} (1/{})'.format(
+             text='Binding rates: k_off = {:.4g}, k_on = {:.4g} (1/{})'.format(
                  k_off, k_on, Output_Parameters[2]), font=arial).grid(row=8, column=0)
 
 
@@ -641,13 +666,16 @@ def show_results():
         info_best_fit_label = tk.Label(output_results_root, text="The parameters with best fit are below:", font=arial)
         info_best_fit_label.grid(row=5, column=0, padx=30, pady=3, sticky=tk.N)
 
-        fit_D_label = tk.Label(output_results_root, text="D = {:.4e} {}^2/{} with standard deviation = {:.4e}".
-                               format(stat_D, Output_Parameters[1], Output_Parameters[2], sd_D), font=arial)
-        fit_D_label.grid(row=6, column=0, padx=30, pady=3, sticky=tk.N)
-
-        fit_v_label = tk.Label(output_results_root, text="v = {:.4e} {}/{} with standard deviation = {:.4e}".
-                               format(stat_v, Output_Parameters[1], Output_Parameters[2], sd_v), font=arial)
-        fit_v_label.grid(row=7, column=0, padx=30, pady=3, sticky=tk.N)
+        tk.Label(output_results_root,
+                 text='D = {:.4e}, v = {:.4e}, k_off = {:.4e} (output units)'.format(
+                     stat_D, stat_v, stat_k_off), font=arial).grid(row=6, column=0)
+        fit_note = 'RMSE = {:.4g}; bounds: {}'.format(
+            fit_result['rmse'], ', '.join(fit_result['at_bounds']) or 'none')
+        if comparison is not None:
+            fit_note += '; irreversible RMSE = {:.4g}'.format(comparison['irreversible']['rmse'])
+            if comparison['warnings']:
+                fit_note += '\n' + '\n'.join(comparison['warnings'])
+        tk.Label(output_results_root, text=fit_note, font=arial).grid(row=7, column=0)
 
     style.configure('Save.TButton', font=arial, borderless=1)
     save_calcilated_data_button = ttk.Button(output_results_root, text="Save fitted points",
@@ -675,7 +703,8 @@ def show_results():
                 if type(experimental_release[i]) == np.ndarray:
                     if i == 0:
                         plt.subplot(rows, columns, Q_position)
-                    plt.plot(experimental_time[0], experimental_release[i])
+                    scale = mass * (1 if geometry == 'slab' else count) / 100 if release_percent.get() else 1
+                    plt.plot(experimental_time[0], experimental_release[i] * scale, 'ok', label='Observed')
 
             for i in range(len(experimental_concentration)):
                 if type(experimental_concentration[i]) == np.ndarray:
@@ -686,7 +715,10 @@ def show_results():
         # Plot the amount of drug released over time.
         if 'Q' in plot:
             plt.subplot(rows, columns, Q_position)
-            plt.plot(t, Q1, ':b')
+            plt.plot(t, Q1, ':b', label='Reversible' if comparison is not None else 'Model')
+            if original_Q is not None:
+                plt.plot(t, original_Q, '--', color='gray', label='Irreversible')
+                plt.legend()
             plt.xlabel(f'Time (${Output_Parameters[2]}$)', fontsize=x_text_size)
             plt.ylabel(f'Amount of Drug Released (${Output_Parameters[0]}$)',
                        fontsize=y_text_size)
@@ -726,6 +758,17 @@ def show_results():
                        fontsize=y_text_size)
 
         plt.suptitle("Results graphs", fontsize=y_text_size * 1.4)
+        if comparison is not None:
+            fig, axes = plt.subplots(1, 2, figsize=(10, 4), constrained_layout=True)
+            axes[0].plot(t, Q1 - original_Q, color='crimson')
+            axes[0].axvline(max(experimental_time[0]), color='gray', linestyle=':')
+            axes[0].set(xlabel='Time (' + Output_Parameters[2] + ')',
+                        ylabel='Released mass difference (' + Output_Parameters[0] + ')',
+                        title='Reversible minus irreversible')
+            profile = [fit for fit in comparison['profile'] if fit['success']]
+            axes[1].plot([fit['k_off'] for fit in profile], [fit['delta_objective'] for fit in profile], 'o-')
+            axes[1].set(xlabel='k_off (1/' + Output_Parameters[2] + ')', ylabel='Increase in objective',
+                        title='Rate profile (not a confidence interval)')
         plt.show()
 
 
@@ -1143,7 +1186,7 @@ entry_bins = tk.Entry(tab1, width=15)
 entry_bins.grid(row=21, column=1, padx=15, pady=3, sticky=tk.W)
 entry_bins.insert(0, '10 (default)')
 
-k_off_label = tk.Label(tab1, text='Unbinding k_off [1/input time unit]:')
+k_off_label = tk.Label(tab1, text='k_off / fit guess [1/input time unit]:')
 k_off_label.grid(row=22, column=0, padx=15, pady=3, sticky=tk.E)
 entry_k_off = tk.Entry(tab1, width=15)
 entry_k_off.grid(row=22, column=1, padx=15, pady=3, sticky=tk.W)
@@ -1205,6 +1248,19 @@ concentration_column_label.grid(row=16, column=2, padx=10, pady=3, sticky=tk.W)
 entry_concentration_column = tk.Entry(tab1, width=10)
 entry_concentration_column.grid(row=16, column=3, padx=10, pady=3, sticky=tk.W)
 
+tk.Label(tab1, text='Uncertainty column (optional):').grid(row=17, column=2, sticky=tk.W)
+entry_sigma_column = tk.Entry(tab1, width=10)
+entry_sigma_column.grid(row=17, column=3, sticky=tk.W)
+fit_binding = tk.BooleanVar(value=True)
+tk.Checkbutton(tab1, text='Fit k_off and compare with irreversible', variable=fit_binding).grid(
+    row=18, column=2, columnspan=2, sticky=tk.W)
+profile_binding = tk.BooleanVar(value=False)
+tk.Checkbutton(tab1, text='Profile k_off (additional fits)', variable=profile_binding).grid(
+    row=19, column=2, columnspan=2, sticky=tk.W)
+release_percent = tk.BooleanVar(value=False)
+tk.Checkbutton(tab1, text='Release data are percent of total loading', variable=release_percent).grid(
+    row=20, column=2, columnspan=2, sticky=tk.W)
+
 "###-=-=-=-=-=-=-=- Output results -=-=-=-=-=-=-=-###"
 
 output_results_root = tk.Label(tab1, highlightthickness=1)
@@ -1236,7 +1292,7 @@ info5_label = tk.Label(tab2, text='Notes About Parameter Choices', font=arial). 
     grid(row=5, column=0, padx=10, sticky=tk.N, pady=10)
 info6_label = tk.Label(tab2, text='- Total drug includes free and bound drug. The 13.88% bound default is the PLA/betamethasone assumption; use 0% for all-free loading.',
                        wraplength=root.winfo_reqwidth() * 5).grid(row=6, column=0, padx=10, sticky=tk.W, pady=2)
-info7_label = tk.Label(tab2, text='- k_off uses inverse input time units. Zero disables binding exchange; k_on is derived from the initial bound fraction. Fits hold these rates fixed.',
+info7_label = tk.Label(tab2, text='- k_off uses inverse input time units. Zero disables binding exchange; k_on is derived from the initial bound fraction. Enable Fit k_off to estimate unbinding; disable it to hold the rate fixed.',
                        wraplength=root.winfo_reqwidth() * 5).grid(row=7, column=0, padx=10, sticky=tk.W, pady=2)
 info8_label = tk.Label(tab2, text='- The larger the value chosen for N is, ti must chosen sufficiently large and ' +
                                   'tolerance sufficiently low.',

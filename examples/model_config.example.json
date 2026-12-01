@@ -1,0 +1,17 @@
+{
+  "data_description": "REPLACE WITH DATA SOURCE - geometry and guesses below are placeholders",
+  "units": {"time": "day", "length": "um", "mass": "ug"},
+  "model": {
+    "geometry": "cylinder",
+    "radius": 1.0,
+    "height": 10.0,
+    "compartments": 20,
+    "total_mass": 120.0,
+    "bound_fraction": 0.1388,
+    "tolerance": 0.01
+  },
+  "count": 1,
+  "size_sd": 0.0,
+  "size_bins": 10,
+  "initial_guess": [0.1, 0.003, 0.1]
+}
