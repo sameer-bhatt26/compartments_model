@@ -114,6 +114,8 @@ def compare_models(predict, time, values, guess, *, radius, sigma=None,
     report = progress if progress is not None else lambda message: None
     report('Fitting irreversible model (k_off = 0)')
     baseline = fit_parameters(predict, time, values, guess, fixed_off=0, **options)
+    report('Irreversible RMSE = {:.6g}; D = {:.6g}, v = {:.6g}'.format(
+        baseline['rmse'], baseline['D'], baseline['v']))
     if not baseline['success']:
         raise RuntimeError('Irreversible fit did not converge: ' + baseline['message'])
     # The extended model includes the exact zero-rate optimum as a candidate.
@@ -126,6 +128,7 @@ def compare_models(predict, time, values, guess, *, radius, sigma=None,
         report('Fitting reversible model from k_off = {:.4g}'.format(rate))
         fit = fit_parameters(predict, time, values, [baseline['D'], baseline['v'], rate], **options)
         candidates.append(fit)
+        report('Reversible RMSE = {:.6g}; k_off = {:.6g}'.format(fit['rmse'], fit['k_off']))
     successful = [item for item in candidates if item['success']]
     best = min(successful, key=lambda item: item['objective'])
     rates = np.unique(np.r_[0., np.asarray(profile_rates, float), best['k_off']])

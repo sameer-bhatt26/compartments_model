@@ -1,0 +1,44 @@
+{
+  "data_description": "Experimental BET/PLA release: Alves 2019, digitized from Marriott 2022 Fig. 4(b)",
+  "synthetic": false,
+  "units": {
+    "time": "hour",
+    "length": "um",
+    "mass": "normalized drug mass"
+  },
+  "model": {
+    "geometry": "cylinder",
+    "radius": 1.27,
+    "height": 1,
+    "compartments": 20,
+    "total_mass": 100,
+    "bound_fraction": 0.1388,
+    "rtol": 1e-07,
+    "atol": 1e-10
+  },
+  "count": 1000,
+  "size_sd": 0.17,
+  "size_bins": 7,
+  "initial_guess": [
+    0.00722,
+    4.8e-05,
+    0.001
+  ],
+  "upper_bounds": [
+    0.1,
+    0.001,
+    1.0
+  ],
+  "published_parameters": {
+    "D": 0.00722,
+    "v": 4.8e-05,
+    "bound_fraction": 0.1388,
+    "compartments": 100
+  },
+  "notes": [
+    "Fixed 13.88% initially bound in both fits, as proposed. Marriott originally fitted this fraction.",
+    "Equal drug mass per fibre; deterministic discretized normal radii follow the existing implementation.",
+    "Bounds: D <= 0.1 um^2/h, v <= 0.001 um/h, k_off <= 1/h.",
+    "Digitized experimental means, not raw replicate measurements. Unweighted least squares."
+  ]
+}

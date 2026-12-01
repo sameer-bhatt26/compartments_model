@@ -7,6 +7,7 @@ internally, and initial loading is defined at time zero.
 
 import numpy as np
 from scipy.integrate import solve_ivp
+from scipy.sparse import lil_matrix
 
 
 def binding_rates(bound_fraction, k_off):
@@ -34,7 +35,7 @@ def simulate_release(times, *, geometry, radius, compartments, diffusion, erosio
     is integrated up to each exact erosion time, independently of output times.
 
     `tolerance` caps the surface permeability as in the published code.
-    A separate 1e-10 relative shell-volume floor regularizes the vanishing
+    A separate 1e-6 relative shell-volume floor regularizes the vanishing
     volume at each boundary; its residual mass is transferred to released mass.
     """
     times = np.asarray(times, dtype=float)
@@ -88,7 +89,9 @@ def simulate_release(times, *, geometry, radius, compartments, diffusion, erosio
             current_edges = np.r_[edges[:n], outer]
             volumes = np.diff(current_edges**power)
             # Only the shrinking shell can approach zero volume.
-            volumes[-1] = max(volumes[-1], 1e-10 * initial_volumes[n - 1])
+            # A smaller floor makes the terminal shell's relaxation time
+            # shorter than floating-point time resolution at large N.
+            volumes[-1] = max(volumes[-1], 1e-6 * initial_volumes[n - 1])
             mids = (current_edges[1:] + current_edges[:-1]) / 2
             area = power * outer**(power - 1)
             permeability = 2 * d / max(outer - edges[n - 1], tolerance * dr)
@@ -112,8 +115,18 @@ def simulate_release(times, *, geometry, radius, compartments, diffusion, erosio
 
         indices = np.flatnonzero((times >= start) & (times <= end))
         if end > start:
+            # Each shell exchanges only with its neighbours and its own bound
+            # pool. Sparse differencing makes the published N=100 practical.
+            sparsity = lil_matrix((2*n + 1, 2*n + 1), dtype=bool)
+            for i in range(n):
+                sparsity[i, max(0, i-1):min(n, i+2)] = True
+                sparsity[i, n+i] = True
+                sparsity[n+i, i] = True
+                sparsity[n+i, n+i] = True
+            sparsity[-1, n-1] = sparsity[-1, 2*n-1] = True
             solution = solve_ivp(rhs, (start, end), y, method='BDF',
-                                 rtol=rtol, atol=atol, dense_output=True)
+                                 rtol=rtol, atol=atol, dense_output=True,
+                                 jac_sparsity=sparsity.tocsc())
             if not solution.success:
                 raise RuntimeError('Release integration failed: ' + solution.message)
             samples = (solution.sol(times[indices]).T if len(indices)

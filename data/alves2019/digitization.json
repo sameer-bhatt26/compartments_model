@@ -1,0 +1,24 @@
+{
+  "source_doi": "10.1016/j.xphs.2022.07.008",
+  "figure": "4(b)",
+  "experimental_source_doi": "10.1016/j.eurpolymj.2019.05.001",
+  "experimental_figure": "11, left panel, 14% BET",
+  "image_url": "https://ars.els-cdn.com/content/image/1-s2.0-S0022354922003008-gr4_lrg.jpg",
+  "image_dimensions": [
+    2667,
+    3171
+  ],
+  "x_calibration_polynomial": [
+    0.07863694856483962,
+    -30.858437208654276
+  ],
+  "y_calibration_polynomial": [
+    -0.07426617681692918,
+    217.74866759363823
+  ],
+  "excluded_overlapping_time_hours": [
+    1.5,
+    4
+  ],
+  "method": "15 visually resolved hollow square marker centres. Both time and release are calibrated from pixels, without snapping. Nominal times are an approximate reference only. Two substantially overlapped early markers excluded, not imputed. No raw replicates or numerical measurement uncertainties recovered."
+}

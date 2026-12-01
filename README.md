@@ -85,6 +85,14 @@ rate grid and optimization budget. The profile grid must lie inside the bounds.
 A bound-limited optimum is flagged and should be investigated, not interpreted
 as a uniquely measured rate.
 
+### Published BET/PLA experimental data
+
+The `data/alves2019` directory now contains 15 digitized experimental means
+from Marriott Figure 4(b), cross-checked against Alves Figure 11, with the
+physical radius distribution, source citations and extraction coordinates.
+See [data provenance and reproduction instructions](data/alves2019/README.md).
+These are approximate plotted values; raw replicates were not obtained.
+
 ### Synthetic demonstration
 
 ```sh
@@ -98,8 +106,8 @@ for scientific fits. No paper-derived binding rate is claimed.
 
 The upstream `testfiles/testfile.xlsx` has eight unlabeled observations through
 time 36, without documented units or provenance. It is **not verified as the
-seven-day betamethasone dataset**. Supply the actual measurements and physical
-parameters before drawing conclusions about the paper.
+seven-day betamethasone dataset**. Use the separately documented `data/alves2019` dataset for the
+BET/PLA comparison.
 
 ## Interpreting model comparison
 
@@ -184,7 +192,8 @@ implementation within numerical tolerance. Release starts at zero at time
 zero and is integrated as a state rather than a rectangular flux sum.
 
 The existing tolerance input still caps surface permeability. A separate
-relative shell-volume floor of 1e-10 prevents division by zero at disappearance;
+relative shell-volume floor of 1e-6 prevents division by zero and unresolved
+terminal stiffness at disappearance;
 any remaining shell inventory is transferred to released mass at that event.
 The stiff ODE solver uses normalized loading, so small physical mass units do
 not change its absolute accuracy. Initial loading is defined at time zero;
